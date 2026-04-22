@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Doctor Strange Magic Circle AR</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: sans-serif; }
+  #container { position: relative; width: 100vw; height: 100vh; }
+  #webcam { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+  #canvas3d { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+  #ui { position: absolute; top: 16px; left: 16px; z-index: 10; }
+  #status { color: #00ff88; font-size: 13px; background: rgba(0,0,0,0.6); padding: 6px 12px; border-radius: 20px; border: 1px solid #00ff8844; margin-bottom: 8px; }
+  #hand-count { color: #ff8800; font-size: 13px; background: rgba(0,0,0,0.6); padding: 6px 12px; border-radius: 20px; border: 1px solid #ff880044; }
+  #loading { position: absolute; inset: 0; background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 100; }
+  #loading p { color: #00ff88; font-size: 16px; margin-top: 16px; }
+  .spinner { width: 48px; height: 48px; border: 3px solid #00ff8822; border-top-color: #00ff88; border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #start-btn { margin-top: 20px; padding: 10px 28px; background: transparent; border: 1px solid #00ff88; color: #00ff88; font-size: 15px; border-radius: 24px; cursor: pointer; display: none; }
+  #start-btn:hover { background: #00ff8822; }
+</style>
+</head>
+<body>
+<div id="loading">
+  <div class="spinner"></div>
+  <p id="loading-msg">Loading MediaPipe Hands...</p>
+  <button id="start-btn" onclick="startCamera()">Allow Camera & Start</button>
+</div>
+
+<div id="container">
+  <video id="webcam" autoplay muted playsinline></video>
+  <canvas id="overlay"></canvas>
+  <canvas id="canvas3d"></canvas>
+  <div id="ui">
+    <div id="status">● Initializing...</div>
+    <div id="hand-count">Hands: 0</div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" crossorigin="anonymous"></script>
+
+<script>
+const video = document.getElementById('webcam');
+const overlay = document.getElementById('overlay');
+const canvas3d = document.getElementById('canvas3d');
+const statusEl = document.getElementById('status');
+const handCountEl = document.getElementById('hand-count');
+const loadingEl = document.getElementById('loading');
+const loadingMsg = document.getElementById('loading-msg');
+const startBtn = document.getElementById('start-btn');
+
+let overlayCtx, handResults = [], clock;
+let scene, camera, renderer, magicGroups = [];
+let time = 0;
+
+function resizeAll() {
+  overlay.width = window.innerWidth;
+  overlay.height = window.innerHeight;
+  canvas3d.width = window.innerWidth;
+  canvas3d.height = window.innerHeight;
+  if (renderer) {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+  }
+}
+
+window.addEventListener('resize', resizeAll);
+resizeAll();
+overlayCtx = overlay.getContext('2d');
+
+function initThree() {
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.z = 5;
+
+  renderer = new THREE.WebGLRenderer({ canvas: canvas3d, alpha: true, antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x000000, 0);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+  clock = new THREE.Clock();
+}
+
+function createMagicCircle() {
+  const group = new THREE.Group();
+  const neon = [0x00ff88, 0xff6600, 0x00ccff, 0xffff00, 0xff00aa];
+
+  const ringConfigs = [
+    { r: 1.0, tube: 0.012, segs: 128, color: 0x00ff88, speed: 0.4, tilt: 0 },
+    { r: 0.75, tube: 0.010, segs: 128, color: 0xff6600, speed: -0.6, tilt: 0.3 },
+    { r: 0.55, tube: 0.009, segs: 128, color: 0x00ccff, speed: 0.9, tilt: -0.5 },
+    { r: 0.35, tube: 0.008, segs: 96,  color: 0xffff00, speed: -1.2, tilt: 0.8 },
+    { r: 0.18, tube: 0.007, segs: 64,  color: 0xff00aa, speed: 1.8, tilt: -0.3 },
+  ];
+
+  const rings = [];
+  ringConfigs.forEach(cfg => {
+    const geo = new THREE.TorusGeometry(cfg.r, cfg.tube, 16, cfg.segs);
+    const mat = new THREE.MeshBasicMaterial({ color: cfg.color, transparent: true, opacity: 0.9 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = cfg.tilt;
+    mesh.userData = { speed: cfg.speed, baseOpacity: 0.9 };
+    rings.push(mesh);
+    group.add(mesh);
+
+    for (let g = 0; g < 3; g++) {
+      const glowGeo = new THREE.TorusGeometry(cfg.r, cfg.tube * (3 + g * 2), 8, cfg.segs);
+      const glowMat = new THREE.MeshBasicMaterial({ color: cfg.color, transparent: true, opacity: 0.08 - g * 0.02 });
+      const glowMesh = new THREE.Mesh(glowGeo, glowMat);
+      glowMesh.rotation.x = cfg.tilt;
+      glowMesh.userData = { speed: cfg.speed, glow: true };
+      group.add(glowMesh);
+    }
+  });
+
+  const spoke = (count, radius, col) => {
+    const g = new THREE.Group();
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2;
+      const pts = [
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(Math.cos(ang) * radius, Math.sin(ang) * radius, 0)
+      ];
+      const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      const mat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.5 });
+      g.add(new THREE.Line(geo, mat));
+    }
+    return g;
+  };
+
+  const spokes1 = spoke(12, 1.0, 0x00ff88);
+  const spokes2 = spoke(8, 0.75, 0xff6600);
+  const spokes3 = spoke(6, 0.55, 0x00ccff);
+  spokes1.userData = { speed: 0.15 };
+  spokes2.userData = { speed: -0.2 };
+  spokes3.userData = { speed: 0.35 };
+  group.add(spokes1, spokes2, spokes3);
+
+  const polyPoints = n => {
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const a = (i / n) * Math.PI * 2 - Math.PI / 2;
+      pts.push(new THREE.Vector3(Math.cos(a) * 0.62, Math.sin(a) * 0.62, 0));
+    }
+    return pts;
+  };
+
+  const triGeo = new THREE.BufferGeometry().setFromPoints(polyPoints(3));
+  const triMat = new THREE.LineBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.7 });
+  const tri = new THREE.Line(triGeo, triMat);
+  tri.userData = { speed: -0.25 };
+  group.add(tri);
+
+  const hexGeo = new THREE.BufferGeometry().setFromPoints(polyPoints(6));
+  const hexMat = new THREE.LineBasicMaterial({ color: 0xff6600, transparent: true, opacity: 0.6 });
+  const hex = new THREE.Line(hexGeo, hexMat);
+  hex.userData = { speed: 0.2 };
+  group.add(hex);
+
+  const starPoints = [];
+  for (let i = 0; i <= 10; i++) {
+    const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    const r = i % 2 === 0 ? 0.88 : 0.44;
+    starPoints.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0));
+  }
+  const starGeo = new THREE.BufferGeometry().setFromPoints(starPoints);
+  const starMat = new THREE.LineBasicMaterial({ color: 0xffff00, transparent: true, opacity: 0.5 });
+  const star = new THREE.Line(starGeo, starMat);
+  star.userData = { speed: -0.3 };
+  group.add(star);
+
+  const runeGeo = new THREE.BufferGeometry().setFromPoints(polyPoints(8));
+  const runeMat = new THREE.LineBasicMaterial({ color: 0x00ccff, transparent: true, opacity: 0.55 });
+  const rune = new THREE.Line(runeGeo, runeMat);
+  rune.scale.setScalar(0.45);
+  rune.userData = { speed: 0.5 };
+  group.add(rune);
+
+  const particleCount = 150;
+  const pPositions = new Float32Array(particleCount * 3);
+  const pColors = new Float32Array(particleCount * 3);
+  const pSpeeds = [];
+  const cols = [[0, 1, 0.53], [1, 0.4, 0], [0, 0.8, 1], [1, 1, 0]];
+
+  for (let i = 0; i < particleCount; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const radius = 0.1 + Math.random() * 1.1;
+    pPositions[i * 3] = Math.cos(angle) * radius;
+    pPositions[i * 3 + 1] = Math.sin(angle) * radius;
+    pPositions[i * 3 + 2] = (Math.random() - 0.5) * 0.3;
+    const c = cols[Math.floor(Math.random() * cols.length)];
+    pColors[i * 3] = c[0]; pColors[i * 3 + 1] = c[1]; pColors[i * 3 + 2] = c[2];
+    pSpeeds.push({ angle, radius, speed: (Math.random() - 0.5) * 0.8, z: pPositions[i * 3 + 2] });
+  }
+
+  const pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+  pGeo.setAttribute('color', new THREE.BufferAttribute(pColors, 3));
+  const pMat = new THREE.PointsMaterial({ size: 0.022, vertexColors: true, transparent: true, opacity: 0.85, sizeAttenuation: true });
+  const particles = new THREE.Points(pGeo, pMat);
+  particles.userData = { isParticles: true, speeds: pSpeeds };
+  group.add(particles);
+
+  group.userData = { rings, spokes: [spokes1, spokes2, spokes3], polys: [tri, hex, star, rune] };
+  return group;
+}
+
+function animateMagicGroup(group, t) {
+  const pulse = 1 + 0.06 * Math.sin(t * 2.5);
+  group.scale.setScalar(pulse);
+
+  group.children.forEach(child => {
+    if (child.userData.speed !== undefined && !child.userData.glow) {
+      child.rotation.z += child.userData.speed * 0.016;
+    }
+    if (child.userData.glow) {
+      child.rotation.z += child.userData.speed * 0.016;
+      child.material.opacity = (0.04 + 0.03 * Math.sin(t * 3)) * (1 - (child.userData.glowLayer || 0) * 0.01);
+    }
+    if (child.userData.isParticles) {
+      const speeds = child.userData.speeds;
+      const pos = child.geometry.attributes.position.array;
+      for (let i = 0; i < speeds.length; i++) {
+        speeds[i].angle += speeds[i].speed * 0.016;
+        pos[i * 3] = Math.cos(speeds[i].angle) * speeds[i].radius;
+        pos[i * 3 + 1] = Math.sin(speeds[i].angle) * speeds[i].radius;
+        pos[i * 3 + 2] = speeds[i].z + 0.05 * Math.sin(t * 2 + i);
+      }
+      child.geometry.attributes.position.needsUpdate = true;
+      child.material.opacity = 0.6 + 0.3 * Math.sin(t * 1.5);
+    }
+  });
+}
+
+function screenToWorld(sx, sy) {
+  const nx = (sx / window.innerWidth) * 2 - 1;
+  const ny = -(sy / window.innerHeight) * 2 + 1;
+  const vec = new THREE.Vector3(nx, ny, 0.5);
+  vec.unproject(camera);
+  const dir = vec.sub(camera.position).normalize();
+  const dist = -camera.position.z / dir.z;
+  return camera.position.clone().add(dir.multiplyScalar(dist));
+}
+
+function palmCenter(landmarks) {
+  const wrist = landmarks[0];
+  const midBase = landmarks[9];
+  return {
+    x: (wrist.x + midBase.x) / 2,
+    y: (wrist.y + midBase.y) / 2
+  };
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  time += dt;
+
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+
+  if (handResults.length === 0) {
+    while (magicGroups.length > 0) {
+      scene.remove(magicGroups.pop());
+    }
+  } else {
+    while (magicGroups.length < handResults.length) {
+      const mg = createMagicCircle();
+      scene.add(mg);
+      magicGroups.push(mg);
+    }
+    while (magicGroups.length > handResults.length) {
+      scene.remove(magicGroups.pop());
+    }
+
+    handResults.forEach((hand, i) => {
+      const palm = palmCenter(hand.landmarks);
+      const sx = (1 - palm.x) * window.innerWidth;
+      const sy = palm.y * window.innerHeight;
+      const worldPos = screenToWorld(sx, sy);
+
+      const mg = magicGroups[i];
+      mg.position.lerp(worldPos, 0.2);
+
+      const wrist = hand.landmarks[0];
+      const indexTip = hand.landmarks[8];
+      const dx = indexTip.x - wrist.x;
+      const dy = indexTip.y - wrist.y;
+      const handAngle = Math.atan2(dy, dx);
+      mg.rotation.z += (handAngle - mg.rotation.z) * 0.08;
+
+      const pinky = hand.landmarks[20];
+      const thumbTip = hand.landmarks[4];
+      const spread = Math.sqrt(Math.pow(pinky.x - thumbTip.x, 2) + Math.pow(pinky.y - thumbTip.y, 2));
+      const targetScale = 0.7 + spread * 3.5;
+      mg.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), 0.12);
+
+      animateMagicGroup(mg, time);
+
+      overlayCtx.save();
+      overlayCtx.shadowBlur = 12;
+      overlayCtx.shadowColor = '#00ff88';
+      hand.landmarks.forEach((lm, idx) => {
+        const lx = (1 - lm.x) * overlay.width;
+        const ly = lm.y * overlay.height;
+        overlayCtx.beginPath();
+        overlayCtx.arc(lx, ly, idx === 0 ? 5 : 3, 0, Math.PI * 2);
+        overlayCtx.fillStyle = idx === 0 ? '#ff6600' : '#00ff88';
+        overlayCtx.fill();
+      });
+      const connections = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+      overlayCtx.strokeStyle = '#00ff8866';
+      overlayCtx.lineWidth = 1.5;
+      connections.forEach(([a, b]) => {
+        const ax = (1 - hand.landmarks[a].x) * overlay.width;
+        const ay = hand.landmarks[a].y * overlay.height;
+        const bx = (1 - hand.landmarks[b].x) * overlay.width;
+        const by = hand.landmarks[b].y * overlay.height;
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(ax, ay);
+        overlayCtx.lineTo(bx, by);
+        overlayCtx.stroke();
+      });
+      overlayCtx.restore();
+    });
+  }
+
+  renderer.render(scene, camera);
+}
+
+async function startCamera() {
+  try {
+    loadingMsg.textContent = 'Requesting camera access...';
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' }, audio: false });
+    video.srcObject = stream;
+    await new Promise(r => video.onloadedmetadata = r);
+    loadingMsg.textContent = 'Camera ready! Loading hand model...';
+    startBtn.style.display = 'none';
+    initHandTracking();
+  } catch (e) {
+    loadingMsg.textContent = 'Camera error: ' + e.message;
+    loadingMsg.style.color = '#ff4444';
+  }
+}
+
+function initHandTracking() {
+  const hands = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.5
+  });
+
+  hands.onResults(results => {
+    handResults = [];
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+      results.multiHandLandmarks.forEach((landmarks, i) => {
+        handResults.push({ landmarks, handedness: results.multiHandedness[i] });
+      });
+    }
+    handCountEl.textContent = `Hands: ${handResults.length}`;
+    statusEl.textContent = handResults.length > 0 ? '● Hand detected' : '● Searching for hand...';
+    statusEl.style.color = handResults.length > 0 ? '#00ff88' : '#ff8800';
+  });
+
+  const mpCamera = new Camera(video, {
+    onFrame: async () => { await hands.send({ image: video }); },
+    width: 1280, height: 720
+  });
+
+  mpCamera.start().then(() => {
+    loadingEl.style.display = 'none';
+    statusEl.textContent = '● Searching for hand...';
+    animate();
+  });
+}
+
+initThree();
+loadingMsg.textContent = 'Ready to start!';
+startBtn.style.display = 'block';
+startBtn.textContent = 'Start AR Experience';
+</script>
+</body>
+</html>
